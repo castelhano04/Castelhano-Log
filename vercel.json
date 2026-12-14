@@ -1,0 +1,1 @@
+{"framework":null,"functions":{"api/accounts.js":{"maxDuration":60}},"headers":[{"source":"/api/(.*)","headers":[{"key":"Cache-Control","value":"no-store"}]}]}

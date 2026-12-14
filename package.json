@@ -1,0 +1,1 @@
+{"name":"castelhano-log-v07","version":"7.0.0","private":true,"type":"module","engines":{"node":"22.x"},"dependencies":{"firebase-admin":"^13.0.0"}}
