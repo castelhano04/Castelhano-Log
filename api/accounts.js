@@ -1,4 +1,3 @@
-
 import { initializeApp, getApps, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
@@ -46,12 +45,14 @@ function service() {
 }
 
 function matching(p, t) {
-  return (
-    p?.managed === true &&
+  return p?.managed === true &&
     p.authEmail === t.email &&
+    (
+      p.authEmail.endsWith('@' + DOMAIN) ||
+      t.email_verified === true
+    ) &&
     p.active === true &&
-    t.auth_time >= (p.validAfter || 0)
-  );
+    t.auth_time >= (p.validAfter || 0);
 }
 
 function requireMaster(p, t) {
@@ -86,11 +87,9 @@ const usernameOK = s =>
   !s.includes('..');
 
 function goodName(s) {
-  return (
-    typeof s === 'string' &&
+  return typeof s === 'string' &&
     s.trim().length > 0 &&
-    s.trim().length <= 100
-  );
+    s.trim().length <= 100;
 }
 
 async function begin(db, ref, actor, kind) {
@@ -165,7 +164,7 @@ async function verifyCurrent(t, password) {
 
   const r = await fetch(
     'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' +
-      encodeURIComponent(key),
+    encodeURIComponent(key),
     {
       method: 'POST',
       headers: {
@@ -194,6 +193,66 @@ async function verifyCurrent(t, password) {
   }
 }
 
+const validEmail = s =>
+  typeof s === 'string' &&
+  s.length <= 254 &&
+  /^[^\s@]+@[^\s@]+[.][^\s@]+$/.test(s) &&
+  !s.endsWith('@' + DOMAIN);
+
+async function resolveLogin(auth, db, b) {
+  const name = usernameOf(b.username);
+  const password = b.password;
+
+  const invalid = () =>
+    fail(401, 'Usuário ou senha inválidos.');
+
+  if (
+    !usernameOK(name) ||
+    typeof password !== 'string' ||
+    password.length < 1 ||
+    password.length > 128
+  ) {
+    invalid();
+  }
+
+  const keyDoc = (
+    await db.collection('accountUsernames').doc(name).get()
+  ).data();
+
+  if (!keyDoc?.uid) {
+    invalid();
+  }
+
+  const p = (
+    await db.collection('users').doc(keyDoc.uid).get()
+  ).data();
+
+  if (
+    !p?.active ||
+    !p.managed ||
+    p.username !== name ||
+    !validEmail(p.authEmail)
+  ) {
+    invalid();
+  }
+
+  try {
+    await verifyCurrent(
+      {
+        email: p.authEmail,
+        uid: keyDoc.uid
+      },
+      password
+    );
+  } catch {
+    invalid();
+  }
+
+  return {
+    email: p.authEmail
+  };
+}
+
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -216,16 +275,9 @@ export default async function handler(req, res) {
       fail(413, 'Solicitação muito grande.');
     }
 
-    const header = String(req.headers.authorization || '');
-
-    if (!header.startsWith('Bearer ')) {
-      fail(401, 'Entre novamente.');
-    }
-
-    const b =
-      typeof req.body === 'string'
-        ? JSON.parse(req.body)
-        : req.body;
+    const b = typeof req.body === 'string'
+      ? JSON.parse(req.body)
+      : req.body;
 
     if (
       !b ||
@@ -237,6 +289,20 @@ export default async function handler(req, res) {
     }
 
     const { auth, db } = service();
+
+    // LOGIN PELO NOME DE USUARIO
+
+    if (b.action === 'resolveLogin') {
+      return res.status(200).json(
+        await resolveLogin(auth, db, b)
+      );
+    }
+
+    const header = String(req.headers.authorization || '');
+
+    if (!header.startsWith('Bearer ')) {
+      fail(401, 'Entre novamente.');
+    }
 
     let t;
 
@@ -256,31 +322,35 @@ export default async function handler(req, res) {
       );
     }
 
-    // CRIAR ACESSO PELO MASTER
+    // CRIAR CONTA COM E-MAIL REAL
 
     if (b.action === 'create') {
       requireMaster(p, t);
 
       const username = usernameOf(b.username);
 
-      const name =
-        typeof b.name === 'string'
-          ? b.name.trim().toUpperCase()
-          : '';
+      const name = typeof b.name === 'string'
+        ? b.name.trim().toUpperCase()
+        : '';
 
       const orgId = b.orgId;
       const role = b.role;
+
+      const email = typeof b.email === 'string'
+        ? b.email.trim().toLowerCase()
+        : '';
 
       if (
         !usernameOK(username) ||
         !goodName(name) ||
         typeof orgId !== 'string' ||
         !/^[a-zA-Z0-9_-]{1,128}$/.test(orgId) ||
-        !['ADMIN', 'OPERADOR', 'CONSULTA'].includes(role)
+        !['ADMIN', 'OPERADOR', 'CONSULTA'].includes(role) ||
+        !validEmail(email)
       ) {
         fail(
           400,
-          'Informe usuário, nome, empresa e perfil válidos.'
+          'Informe usuário, e-mail real, nome, empresa e perfil válidos.'
         );
       }
 
@@ -290,7 +360,40 @@ export default async function handler(req, res) {
         fail(404, 'Empresa não cadastrada.');
       }
 
-      const email = username + '@' + DOMAIN;
+      const previous = await db
+        .collection('users')
+        .where('username', '==', username)
+        .limit(1)
+        .get();
+
+      if (!previous.empty) {
+        fail(409, 'Nome de usuário já utilizado.');
+      }
+
+      try {
+        await auth.getUserByEmail(username + '@' + DOMAIN);
+        fail(409, 'Nome de usuário já utilizado.');
+      } catch (e) {
+        if (e.code !== 'auth/user-not-found') {
+          throw e;
+        }
+      }
+
+      const keyRef = db
+        .collection('accountUsernames')
+        .doc(username);
+
+      const reservation = randomUUID();
+
+      await db.runTransaction(async tx => {
+        if ((await tx.get(keyRef)).exists) {
+          fail(409, 'Nome de usuário já utilizado.');
+        }
+
+        tx.create(keyRef, {
+          reservation
+        });
+      });
 
       let u;
 
@@ -302,33 +405,68 @@ export default async function handler(req, res) {
           emailVerified: false,
           disabled: false
         });
+
+        await db.runTransaction(async tx => {
+          if (
+            (await tx.get(keyRef)).data()?.reservation !==
+            reservation
+          ) {
+            fail(409, 'Reserva de usuário alterada.');
+          }
+
+          tx.create(
+            db.collection('users').doc(u.uid),
+            {
+              name,
+              role,
+              orgId,
+              active: true,
+              managed: true,
+              username,
+              authEmail: email,
+              mustChangePassword: true,
+              validAfter: 0,
+              createdAt: FieldValue.serverTimestamp(),
+              createdBy: t.uid
+            }
+          );
+
+          tx.set(keyRef, {
+            uid: u.uid
+          });
+        });
+
       } catch (e) {
+        const state = (await keyRef.get()).data();
+
+        if (state?.uid === u?.uid && u) {
+          return res.status(200).json({
+            ok: true,
+            username,
+            uid: u.uid
+          });
+        }
+
+        if (u) {
+          await auth.deleteUser(u.uid);
+        }
+
+        await db.runTransaction(async tx => {
+          if (
+            (await tx.get(keyRef)).data()?.reservation ===
+            reservation
+          ) {
+            tx.delete(keyRef);
+          }
+        });
+
         if (e.code === 'auth/email-already-exists') {
           fail(
             409,
-            'Nome de usuário já utilizado. Escolha outro ou redefina o existente.'
+            'E-mail já utilizado. Use outro e-mail ou vincule a conta existente.'
           );
         }
 
-        throw e;
-      }
-
-      try {
-        await db.collection('users').doc(u.uid).create({
-          name,
-          role,
-          orgId,
-          active: true,
-          managed: true,
-          username,
-          authEmail: email,
-          mustChangePassword: true,
-          validAfter: 0,
-          createdAt: FieldValue.serverTimestamp(),
-          createdBy: t.uid
-        });
-      } catch (e) {
-        await auth.deleteUser(u.uid).catch(() => {});
         throw e;
       }
 
@@ -339,7 +477,7 @@ export default async function handler(req, res) {
       });
     }
 
-    // REDEFINIR SENHA PELO MASTER
+    // REDEFINICAO MANUAL PELO MASTER
 
     if (b.action === 'reset') {
       requireMaster(p, t);
@@ -352,7 +490,13 @@ export default async function handler(req, res) {
       }
 
       const ref = db.collection('users').doc(b.uid);
-      const id = await begin(db, ref, t, 'RESET');
+
+      const id = await begin(
+        db,
+        ref,
+        t,
+        'RESET'
+      );
 
       await auth.updateUser(b.uid, {
         password: b.password
@@ -373,7 +517,7 @@ export default async function handler(req, res) {
       });
     }
 
-    // TROCA OBRIGATÓRIA NO PRIMEIRO ACESSO
+    // TROCA OBRIGATORIA DA SENHA PROVISORIA
 
     if (b.action === 'change') {
       if (
@@ -391,7 +535,12 @@ export default async function handler(req, res) {
 
       await verifyCurrent(t, b.currentPassword);
 
-      const id = await begin(db, self, t, 'CHANGE');
+      const id = await begin(
+        db,
+        self,
+        t,
+        'CHANGE'
+      );
 
       await auth.updateUser(t.uid, {
         password: b.password
@@ -417,18 +566,14 @@ export default async function handler(req, res) {
   } catch (e) {
     const status = e.status || 500;
 
-    // Nunca registrar corpo, tokens ou senhas.
-
     return res.status(status).json({
       ...(e.publicCode ? { code: e.publicCode } : {}),
 
-      error:
-        e.publicMessage ||
-        (
-          status === 500
-            ? 'Não foi possível concluir. Se houve troca de senha interrompida, o MASTER pode redefinir após 3 minutos.'
-            : 'Solicitação recusada.'
-        )
+      error: e.publicMessage || (
+        status === 500
+          ? 'Não foi possível concluir. Se houve troca de senha interrompida, o MASTER pode redefinir após 3 minutos.'
+          : 'Solicitação recusada.'
+      )
     });
   }
 }
